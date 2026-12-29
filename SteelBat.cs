@@ -5,6 +5,7 @@ using System;
 using System.Diagnostics;
 using System.Drawing;
 using System.Drawing.Drawing2D;
+using System.Drawing.Text;
 using System.IO;
 using System.Reflection;
 using System.Runtime.InteropServices;
@@ -339,14 +340,14 @@ namespace SteelBat
         }
     }
 
-    // ---- Tray icons: 16x16 pixel art, drawn in code so there are no image files to ship ----
+    // ---- Tray icons, drawn in code so there are no image files to ship ----
 
     static class Icons
     {
         [DllImport("user32.dll")] static extern bool DestroyIcon(IntPtr handle);
 
-        public static readonly string[] Styles = { "Percent", "PercentWhite", "Battery", "BatteryWhite", "Critter" };
-        public static readonly string[] StyleNames = { "Percent", "Percent (white)", "Battery", "Battery (white)", "Claude critter" };
+        public static readonly string[] Styles = { "Percent", "Battery" };
+        public static readonly string[] StyleNames = { "Percent", "Battery" };
 
         public static bool LightTaskbar()
         {
@@ -379,193 +380,78 @@ namespace SteelBat
         {
             Color bright = light ? Color.FromArgb(25, 25, 25) : Color.FromArgb(240, 240, 240);
             Color faint = light ? Color.FromArgb(150, 150, 150) : Color.FromArgb(110, 110, 110);
-            Color bolt = light ? Color.FromArgb(200, 125, 0) : Color.FromArgb(255, 214, 64);
-            Color level = !reading.HasLevel ? faint : style.EndsWith("White") ? bright : LevelColor(reading, light);
+            Color green = light ? Color.FromArgb(0, 140, 65) : Color.FromArgb(46, 204, 113);
+            Color red = light ? Color.FromArgb(205, 45, 30) : Color.FromArgb(255, 92, 74);
 
-            using (var pixels = new Bitmap(16, 16))
+            // Plain like the other tray icons. Color only when it says something: green charging, red low.
+            Color color = !reading.HasLevel ? faint : reading.State == HeadsetState.Charging ? green : reading.Level <= 20 ? red : bright;
+
+            var bmp = new Bitmap(size, size);
+            using (var g = Graphics.FromImage(bmp))
             {
-                if (style == "Critter") Critter(pixels, reading, faint, bright, bolt);
-                else if (style.StartsWith("Battery")) Battery(pixels, reading, reading.HasLevel ? bright : faint, level, style == "Battery" ? bolt : bright);
-                else Percent(pixels, reading, level, faint, style == "Percent" ? bolt : bright);
-
-                var bmp = new Bitmap(size, size);
-                using (var g = Graphics.FromImage(bmp))
-                {
-                    g.InterpolationMode = InterpolationMode.NearestNeighbor;
-                    g.PixelOffsetMode = PixelOffsetMode.Half;
-                    g.DrawImage(pixels, 0, 0, size, size);
-                }
-                return bmp;
+                if (style == "Battery") Battery(g, size, reading, reading.HasLevel ? bright : faint, color);
+                else Percent(g, size, reading, color);
             }
+            return bmp;
         }
 
-        static Color LevelColor(Reading reading, bool light)
-        {
-            if (reading.State == HeadsetState.Charging || reading.Level > 50) return light ? Color.FromArgb(0, 140, 65) : Color.FromArgb(46, 204, 113);
-            if (reading.Level > 20) return light ? Color.FromArgb(190, 115, 0) : Color.FromArgb(241, 176, 32);
-            return light ? Color.FromArgb(205, 45, 30) : Color.FromArgb(255, 92, 74);
-        }
-
-        static void Fill(Bitmap b, int x, int y, int w, int h, Color color)
-        {
-            for (int j = y; j < y + h; j++)
-                for (int i = x; i < x + w; i++) b.SetPixel(i, j, color);
-        }
-
-        static void Stamp(Bitmap b, string[] art, int x, int y, Color color)
-        {
-            for (int j = 0; j < art.Length; j++)
-                for (int i = 0; i < art[j].Length; i++)
-                    if (art[j][i] == '#') b.SetPixel(x + i, y + j, color);
-        }
-
-        // 3x5 digits, drawn at double size.
-        static readonly string[] Digits =
-        {
-            "####.##.##.####", // 0, top row to bottom row
-            ".#.##..#..#.###",
-            "###..#####..###",
-            "###..####..####",
-            "#.##.####..#..#",
-            "####..###..####",
-            "####..####.####",
-            "###..#..#..#..#",
-            "####.#####.####",
-            "####.####..####",
-        };
-
-        static void Digit(Bitmap b, int digit, int x, int y, Color color)
-        {
-            for (int i = 0; i < 15; i++)
-                if (Digits[digit][i] == '#') Fill(b, x + i % 3 * 2, y + i / 3 * 2, 2, 2, color);
-        }
-
-        static readonly string[] SmallBolt =
-        {
-            "...##",
-            "..##.",
-            "#####",
-            ".##..",
-            "##...",
-        };
-
-        static readonly string[] LargeBolt =
-        {
-            "....##",
-            "...##.",
-            "..##..",
-            "######",
-            "######",
-            "..##..",
-            ".##...",
-            "##....",
-        };
-
-        // The number, with a level bar (or a bolt while charging) underneath.
-        static void Percent(Bitmap b, Reading r, Color color, Color faint, Color bolt)
+        // The number, in the same font and size as the taskbar clock.
+        static void Percent(Graphics g, int size, Reading r, Color color)
         {
             if (!r.HasLevel)
             {
-                Fill(b, 1, 7, 6, 2, color); // "--"
-                Fill(b, 9, 7, 6, 2, color);
+                int h = Math.Max(1, (int)Math.Round(size / 16f));
+                using (var brush = new SolidBrush(color)) g.FillRectangle(brush, size / 4, size / 2, size - size / 4 * 2, h);
                 return;
             }
-            if (r.Level >= 100)
+            string text = r.Level.ToString();
+            using (var brush = new SolidBrush(color))
+            using (var format = new StringFormat(StringFormat.GenericTypographic))
             {
-                Fill(b, 0, 0, 2, 10, color); // narrow 1, so all three digits fit
-                Digit(b, 0, 3, 0, color);
-                Digit(b, 0, 10, 0, color);
-            }
-            else if (r.Level >= 10)
-            {
-                Digit(b, r.Level / 10, 1, 0, color);
-                Digit(b, r.Level % 10, 9, 0, color);
-            }
-            else
-            {
-                Digit(b, r.Level, 5, 0, color);
-            }
-
-            if (r.State == HeadsetState.Charging)
-            {
-                Stamp(b, SmallBolt, 5, 11, bolt);
-                return;
-            }
-            Fill(b, 1, 12, 14, 3, faint);
-            int filled = Steps(r.Level, 14);
-            if (filled > 0) Fill(b, 1, 12, filled, 3, color);
-        }
-
-        static void Battery(Bitmap b, Reading r, Color outline, Color color, Color bolt)
-        {
-            Fill(b, 1, 3, 12, 1, outline);
-            Fill(b, 1, 12, 12, 1, outline);
-            Fill(b, 0, 4, 1, 8, outline);
-            Fill(b, 13, 4, 1, 8, outline);
-            Fill(b, 14, 6, 2, 4, outline);
-            if (!r.HasLevel)
-            {
-                Fill(b, 5, 7, 4, 2, outline);
-                return;
-            }
-            if (r.State == HeadsetState.Charging)
-            {
-                Stamp(b, LargeBolt, 4, 4, bolt);
-                return;
-            }
-            int filled = Steps(r.Level, 10);
-            if (filled > 0) Fill(b, 2, 5, filled, 6, color);
-        }
-
-        // Rounds, but keeps one pixel lit until the battery is really empty.
-        static int Steps(int level, int max)
-        {
-            int n = (int)Math.Round(level * max / 100.0);
-            return level > 0 && n == 0 ? 1 : n;
-        }
-
-        // The little orange Claude Code critter from Mic Toggle.
-        // # body, e eye top (open only), E eye bottom, s closed-eyelid pixel (asleep only), z the sleeping "z".
-        static readonly string[] CritterPixels =
-        {
-            "...........zzzz.",
-            ".............z..",
-            "............z...",
-            "...........zzzz.",
-            "................",
-            "..############..",
-            "..############..",
-            "..##e######e##..",
-            "..##Es####sE##..",
-            "################",
-            "################",
-            "..############..",
-            "..############..",
-            "...#.#....#.#...",
-            "...#.#....#.#...",
-            "................",
-        };
-
-        // Fills up with orange like a battery. Dozes off when low, and is gray and asleep when the headset is off.
-        static void Critter(Bitmap b, Reading r, Color empty, Color zColor, Color bolt)
-        {
-            Color orange = Color.FromArgb(217, 119, 87);
-            Color eye = Color.FromArgb(25, 25, 25);
-            bool charging = r.State == HeadsetState.Charging;
-            bool awake = charging || (r.HasLevel && r.Level > 20);
-            int filled = r.HasLevel ? Steps(r.Level, 10) : 0;
-            for (int y = 0; y < 16; y++)
-                for (int x = 0; x < 16; x++)
+                format.FormatFlags |= StringFormatFlags.NoWrap | StringFormatFlags.NoClip;
+                g.TextRenderingHint = TextRenderingHint.AntiAliasGridFit;
+                float em = (float)Math.Round(size * (text.Length > 2 ? 0.625f : 0.8125f));
+                using (var font = new Font("Segoe UI Semibold", em, FontStyle.Regular, GraphicsUnit.Pixel))
+                using (var path = new GraphicsPath())
                 {
-                    char c = CritterPixels[y][x];
-                    Color body = 14 - y < filled ? orange : empty;
-                    if (c == '#') b.SetPixel(x, y, body);
-                    else if (c == 'e') b.SetPixel(x, y, awake ? eye : body);
-                    else if (c == 'E') b.SetPixel(x, y, eye);
-                    else if (c == 's') b.SetPixel(x, y, awake ? body : eye);
-                    else if (c == 'z' && !awake && r.HasLevel) b.SetPixel(x, y, zColor);
+                    path.AddString(text, font.FontFamily, (int)font.Style, em, PointF.Empty, format);
+                    RectangleF ink = path.GetBounds();
+                    path.Reset();
+                    path.AddString("1", font.FontFamily, (int)font.Style, em, PointF.Empty, format);
+                    RectangleF one = path.GetBounds(); // flat top and bottom: keeps every number on the same line
+                    g.DrawString(text, font, brush, (float)Math.Round((size - ink.Width) / 2f - ink.Left), (float)Math.Round((size - one.Height) / 2f - one.Top), format);
                 }
-            if (charging) Stamp(b, SmallBolt, 11, 0, bolt);
+            }
+        }
+
+        // Lines sit on whole pixels, so the outline stays thin and sharp like the Windows icons.
+        static void Battery(Graphics g, int size, Reading r, Color outline, Color color)
+        {
+            int u = Math.Max(1, (int)Math.Round(size / 16f)); // line width
+            int w = size - 2 * u, h = (int)Math.Round(size * 0.5625f), y = (size - h) / 2;
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            g.PixelOffsetMode = PixelOffsetMode.Half;
+            using (var pen = new Pen(outline, u))
+            using (var body = Rounded(u / 2f, y + u / 2f, w - u, h - u, 2 * u))
+                g.DrawPath(pen, body);
+            using (var brush = new SolidBrush(outline))
+                g.FillRectangle(brush, w + u * 0.5f, y + h / 3, u, h - h / 3 * 2);
+            if (!r.HasLevel || r.Level == 0) return;
+            float fill = Math.Max((w - 4 * u) * r.Level / 100f, u);
+            using (var brush = new SolidBrush(color))
+                g.FillRectangle(brush, 2 * u, y + 2 * u, (float)Math.Round(fill), h - 4 * u);
+        }
+
+        static GraphicsPath Rounded(float x, float y, float w, float h, float radius)
+        {
+            float d = Math.Min(radius * 2, Math.Min(w, h));
+            var path = new GraphicsPath();
+            path.AddArc(x, y, d, d, 180, 90);
+            path.AddArc(x + w - d, y, d, d, 270, 90);
+            path.AddArc(x + w - d, y + h - d, d, d, 0, 90);
+            path.AddArc(x, y + h - d, d, d, 90, 90);
+            path.CloseFigure();
+            return path;
         }
     }
 
