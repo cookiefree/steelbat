@@ -344,8 +344,6 @@ namespace SteelBat
 
     static class Icons
     {
-        [DllImport("user32.dll")] static extern bool DestroyIcon(IntPtr handle);
-
         public static readonly string[] Styles = { "Percent", "Battery" };
         public static readonly string[] StyleNames = { "Percent", "Battery" };
 
@@ -365,20 +363,36 @@ namespace SteelBat
         public static Icon Build(string style, bool light, Reading reading)
         {
             using (var bmp = Draw(style, light, reading, SystemInformation.SmallIconSize.Width))
-                return Icon.FromHandle(bmp.GetHicon());
+                return ToIcon(bmp);
         }
 
-        public static void Free(Icon icon)
+        // Bitmap.GetHicon darkens see-through pixels and the taskbar then does it again, which makes
+        // soft edges faint and jagged. Writing the .ico data ourselves keeps the colors as drawn.
+        static Icon ToIcon(Bitmap bmp)
         {
-            if (icon == null) return;
-            IntPtr handle = icon.Handle;
-            icon.Dispose();
-            DestroyIcon(handle);
+            int size = bmp.Width, maskBytes = (size + 31) / 32 * 4 * size;
+            using (var data = new MemoryStream())
+            using (var w = new BinaryWriter(data))
+            {
+                w.Write((short)0); w.Write((short)1); w.Write((short)1);           // .ico file with one image
+                w.Write((byte)size); w.Write((byte)size); w.Write((short)0);
+                w.Write((short)1); w.Write((short)32);
+                w.Write(40 + size * size * 4 + maskBytes); w.Write(22);
+                w.Write(40); w.Write(size); w.Write(size * 2);                     // BITMAPINFOHEADER
+                w.Write((short)1); w.Write((short)32);
+                for (int i = 0; i < 6; i++) w.Write(0);
+                for (int y = size - 1; y >= 0; y--)                                // bottom row first
+                    for (int x = 0; x < size; x++) w.Write(bmp.GetPixel(x, y).ToArgb());
+                w.Write(new byte[maskBytes]);                                      // unused: alpha does the job
+                w.Flush();
+                data.Position = 0;
+                return new Icon(data, size, size);
+            }
         }
 
         public static Bitmap Draw(string style, bool light, Reading reading, int size)
         {
-            Color bright = light ? Color.FromArgb(25, 25, 25) : Color.FromArgb(240, 240, 240);
+            Color bright = light ? Color.FromArgb(25, 25, 25) : Color.White;
             Color faint = light ? Color.FromArgb(150, 150, 150) : Color.FromArgb(110, 110, 110);
             Color green = light ? Color.FromArgb(0, 140, 65) : Color.FromArgb(46, 204, 113);
             Color red = light ? Color.FromArgb(205, 45, 30) : Color.FromArgb(255, 92, 74);
@@ -390,13 +404,13 @@ namespace SteelBat
             using (var g = Graphics.FromImage(bmp))
             {
                 if (style == "Battery") Battery(g, size, reading, reading.HasLevel ? bright : faint, color);
-                else Percent(g, size, reading, color);
+                else Percent(bmp, g, size, reading, color, light);
             }
             return bmp;
         }
 
-        // The number, in the same font and size as the taskbar clock.
-        static void Percent(Graphics g, int size, Reading r, Color color)
+        // The number, drawn to match the taskbar clock.
+        static void Percent(Bitmap bmp, Graphics g, int size, Reading r, Color color, bool light)
         {
             if (!r.HasLevel)
             {
@@ -405,23 +419,102 @@ namespace SteelBat
                 return;
             }
             string text = r.Level.ToString();
-            using (var brush = new SolidBrush(color))
-            using (var format = new StringFormat(StringFormat.GenericTypographic))
+            int em = (int)Math.Round(size * 0.75f); // the clock is 12px next to 16px icons
+            int gap = Math.Max(1, (int)Math.Round(size / 16f));
+            var digits = new Bitmap[text.Length];
+            try
             {
-                format.FormatFlags |= StringFormatFlags.NoWrap | StringFormatFlags.NoClip;
-                g.TextRenderingHint = TextRenderingHint.AntiAliasGridFit;
-                float em = (float)Math.Round(size * (text.Length > 2 ? 0.625f : 0.8125f));
-                using (var font = new Font("Segoe UI Semibold", em, FontStyle.Regular, GraphicsUnit.Pixel))
-                using (var path = new GraphicsPath())
+                int width;
+                do // only 100 needs to shrink to fit
                 {
-                    path.AddString(text, font.FontFamily, (int)font.Style, em, PointF.Empty, format);
-                    RectangleF ink = path.GetBounds();
-                    path.Reset();
-                    path.AddString("1", font.FontFamily, (int)font.Style, em, PointF.Empty, format);
-                    RectangleF one = path.GetBounds(); // flat top and bottom: keeps every number on the same line
-                    g.DrawString(text, font, brush, (float)Math.Round((size - ink.Width) / 2f - ink.Left), (float)Math.Round((size - one.Height) / 2f - one.Top), format);
+                    width = -gap;
+                    for (int i = 0; i < text.Length; i++)
+                    {
+                        if (digits[i] != null) digits[i].Dispose();
+                        digits[i] = ClockDigit(text[i], em, gap);
+                        width += digits[i].Width + gap;
+                    }
+                    em--;
+                } while (width > size && em > 5);
+                int left = Math.Max(0, (size - width) / 2);
+                foreach (var digit in digits)
+                {
+                    int top = size * 3 / 4 - digit.Height; // same baseline as the clock
+                    for (int y = 0; y < digit.Height; y++)
+                        for (int x = 0; x < digit.Width; x++)
+                        {
+                            double a = digit.GetPixel(x, y).G / 255.0;
+                            if (!light) a = Math.Pow(a, 0.6); // Windows thickens light text on dark a little
+                            if (a > 0 && left + x < size) bmp.SetPixel(left + x, top + y, Color.FromArgb((int)Math.Round(a * 255), color));
+                        }
+                    left += digit.Width + gap;
                 }
             }
+            finally
+            {
+                foreach (var digit in digits)
+                    if (digit != null) digit.Dispose();
+            }
+        }
+
+        // One digit, white on black, cropped to its ink. Tries a few sub-pixel offsets and keeps the sharpest.
+        static Bitmap ClockDigit(char c, int em, int line)
+        {
+            Bitmap best = null;
+            double bestScore = -1;
+            using (var font = ClockFont(em))
+                for (int step = 0; step < 4; step++)
+                    using (var stage = new Bitmap(em * 3, em * 3))
+                    {
+                        using (var g = Graphics.FromImage(stage))
+                        {
+                            g.Clear(Color.Black);
+                            g.TextRenderingHint = TextRenderingHint.AntiAlias;
+                            g.TextContrast = 0;
+                            g.DrawString(c.ToString(), font, Brushes.White, em + step * 0.25f, em / 2, StringFormat.GenericTypographic);
+                        }
+                        Rectangle ink = Ink(stage);
+                        if (c == '1' && font.Name != "Segoe UI")
+                        {
+                            // The clock's 1 stands on a small foot, which GDI+ can't reach in this font.
+                            int stem = ink.Right - 1, half = Math.Max(1, (int)Math.Round(em / 6f));
+                            using (var g = Graphics.FromImage(stage))
+                                g.FillRectangle(Brushes.White, stem - (line - 1) / 2 - half, ink.Bottom - line, half * 2 + line, line);
+                            ink = Ink(stage);
+                        }
+                        double score = 0;
+                        for (int y = ink.Top; y < ink.Bottom; y++)
+                            for (int x = ink.Left; x < ink.Right; x++) score += Math.Pow(stage.GetPixel(x, y).G / 255.0 - 0.5, 2);
+                        score /= ink.Width * ink.Height;
+                        if (score <= bestScore) continue;
+                        bestScore = score;
+                        if (best != null) best.Dispose();
+                        best = stage.Clone(ink, stage.PixelFormat);
+                    }
+            return best;
+        }
+
+        static Rectangle Ink(Bitmap b)
+        {
+            int left = b.Width, top = b.Height, right = 0, bottom = 0;
+            for (int y = 0; y < b.Height; y++)
+                for (int x = 0; x < b.Width; x++)
+                    if (b.GetPixel(x, y).G > 40)
+                    {
+                        left = Math.Min(left, x);
+                        top = Math.Min(top, y);
+                        right = Math.Max(right, x + 1);
+                        bottom = Math.Max(bottom, y + 1);
+                    }
+            return Rectangle.FromLTRB(left, top, right, bottom);
+        }
+
+        static Font ClockFont(int em)
+        {
+            var font = new Font("Segoe UI Variable Small", em, FontStyle.Regular, GraphicsUnit.Pixel);
+            if (font.Name.StartsWith("Segoe UI")) return font;
+            font.Dispose();
+            return new Font("Segoe UI", em, FontStyle.Regular, GraphicsUnit.Pixel); // Windows 10
         }
 
         // Lines sit on whole pixels, so the outline stays thin and sharp like the Windows icons.
@@ -549,7 +642,7 @@ namespace SteelBat
             Icon old = icon;
             icon = Icons.Build(Settings.IconStyle, light, current);
             tray.Icon = icon;
-            Icons.Free(old);
+            if (old != null) old.Dispose();
             tray.Text = text;
         }
 
