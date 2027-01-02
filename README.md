@@ -10,6 +10,8 @@ A Windows tray icon that shows the battery percentage of your SteelSeries Arctis
 2. Run it with the headset's USB dongle plugged in.
 3. The icon appears next to the clock (possibly behind the **^** arrow).
 
+While the headset is off, the icon shows its last known level in gray.
+
 Click the icon to check the battery right away. Right-click it for options: icon style, low battery
 warning and **Start with Windows**.
 

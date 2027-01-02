@@ -30,6 +30,7 @@ namespace SteelBat
     {
         public HeadsetState State;
         public int Level; // percent, only meaningful for On and Charging
+        public int LastLevel = -1; // the last percent seen, or -1; shown in gray while there is no live one
         public string Name = "Arctis Nova 5";
 
         public bool HasLevel
@@ -37,15 +38,22 @@ namespace SteelBat
             get { return State == HeadsetState.On || State == HeadsetState.Charging; }
         }
 
+        // What the icon shows: the live level, else the last one, else -1.
+        public int ShownLevel
+        {
+            get { return HasLevel ? Level : LastLevel; }
+        }
+
         public string Describe()
         {
+            string last = LastLevel >= 0 ? " (last: " + LastLevel + "%)" : "";
             switch (State)
             {
                 case HeadsetState.On: return "Battery: " + Level + "%";
                 case HeadsetState.Charging: return "Battery: " + Level + "% (charging)";
-                case HeadsetState.Off: return "Headset is off";
-                case HeadsetState.NoReply: return "Headset not responding";
-                default: return "Headset not connected";
+                case HeadsetState.Off: return "Headset is off" + last;
+                case HeadsetState.NoReply: return "Headset not responding" + last;
+                default: return "Headset not connected" + last;
             }
         }
     }
@@ -171,6 +179,7 @@ namespace SteelBat
 
         public static string IconStyle = Icons.Styles[0];
         public static int WarnAt = 20;
+        public static int LastLevel = -1; // survives restarts, so the icon has a number while the headset is off
 
         public static void Load()
         {
@@ -186,6 +195,7 @@ namespace SteelBat
                     int number;
                     if (key == "IconStyle" && Array.IndexOf(Icons.Styles, value) >= 0) IconStyle = value;
                     else if (key == "WarnAt" && int.TryParse(value, out number) && Array.IndexOf(WarnLevels, number) >= 0) WarnAt = number;
+                    else if (key == "LastLevel" && int.TryParse(value, out number) && number >= 0 && number <= 100) LastLevel = number;
                 }
             }
             catch
@@ -198,7 +208,7 @@ namespace SteelBat
             try
             {
                 Directory.CreateDirectory(Folder);
-                File.WriteAllLines(FilePath, new[] { "IconStyle=" + IconStyle, "WarnAt=" + WarnAt });
+                File.WriteAllLines(FilePath, new[] { "IconStyle=" + IconStyle, "WarnAt=" + WarnAt, "LastLevel=" + LastLevel });
             }
             catch
             {
@@ -397,7 +407,7 @@ namespace SteelBat
             Color green = light ? Color.FromArgb(0, 140, 65) : Color.FromArgb(46, 204, 113);
             Color red = light ? Color.FromArgb(205, 45, 30) : Color.FromArgb(255, 92, 74);
 
-            // Plain like the other tray icons. Color only when it says something: green charging, red low.
+            // Plain like the other tray icons. Color only when it says something: green charging, red low, gray when not live.
             Color color = !reading.HasLevel ? faint : reading.State == HeadsetState.Charging ? green : reading.Level <= 20 ? red : bright;
 
             var bmp = new Bitmap(size, size);
@@ -412,13 +422,13 @@ namespace SteelBat
         // The number, drawn to match the taskbar clock.
         static void Percent(Bitmap bmp, Graphics g, int size, Reading r, Color color, bool light)
         {
-            if (!r.HasLevel)
+            if (r.ShownLevel < 0)
             {
                 int h = Math.Max(1, (int)Math.Round(size / 16f));
                 using (var brush = new SolidBrush(color)) g.FillRectangle(brush, size / 4, size / 2, size - size / 4 * 2, h);
                 return;
             }
-            string text = r.Level.ToString();
+            string text = r.ShownLevel.ToString();
             int em = (int)Math.Round(size * 0.75f); // the clock is 12px next to 16px icons
             int gap = Math.Max(1, (int)Math.Round(size / 16f));
             var digits = new Bitmap[text.Length];
@@ -529,8 +539,8 @@ namespace SteelBat
                 g.DrawPath(pen, body);
             using (var brush = new SolidBrush(outline))
                 g.FillRectangle(brush, w + u * 0.5f, y + h / 3, u, h - h / 3 * 2);
-            if (!r.HasLevel || r.Level == 0) return;
-            float fill = Math.Max((w - 4 * u) * r.Level / 100f, u);
+            if (r.ShownLevel <= 0) return;
+            float fill = Math.Max((w - 4 * u) * r.ShownLevel / 100f, u);
             using (var brush = new SolidBrush(color))
                 g.FillRectangle(brush, 2 * u, y + 2 * u, (float)Math.Round(fill), h - 4 * u);
         }
@@ -570,6 +580,7 @@ namespace SteelBat
         public TrayApp()
         {
             Settings.Load();
+            current.LastLevel = Settings.LastLevel;
             window = new HiddenWindow();
             window.ReadingReady += delegate { ApplyReading(); };
 
@@ -606,6 +617,12 @@ namespace SteelBat
             reading = false;
             firstReadDone = true;
             Reading next = incoming;
+            if (next.HasLevel && next.Level != Settings.LastLevel)
+            {
+                Settings.LastLevel = next.Level;
+                Settings.Save();
+            }
+            next.LastLevel = Settings.LastLevel;
             misses = next.State == HeadsetState.NoReply ? misses + 1 : 0;
             if (misses == 0 || misses > MissesAllowed || !current.HasLevel) current = next;
             RefreshIcon();
